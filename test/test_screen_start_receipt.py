@@ -254,6 +254,208 @@ class ScreenStartReceiptTest(unittest.TestCase):
             self.dispatch.signature(msg))
         return values
 
+    def install_pause_resume(self, klippy):
+        config = SimpleNamespace(get_printer=lambda: klippy.printer,
+                                 getfloat=lambda name, default: default)
+        pause = pause_resume.PauseResume(config)
+        pause.handle_connect()
+        # Keep position save/restore commands out of the offline worker.
+        klippy.gcode.run_script_from_command = lambda _: None
+        return pause
+
+    def pause_job(self, klippy, signed=True, command='PAUSE'):
+        self.install_pause_resume(klippy)
+        self.contents = b'; first\n' + command.encode() + b'\n; last\n'
+        self.path.write_bytes(self.contents)
+        if signed:
+            klippy.submit(self.intent())
+        else:
+            GCodeDispatch.run_script(klippy.gcode,
+                                     'SDCARD_PRINT_FILE FILENAME='
+                                     + self.filename)
+
+        def dispatch(line):
+            if line == command:
+                GCodeDispatch.run_script(klippy.gcode, line)
+            else:
+                klippy.dispatched.append(line)
+
+        with patch.object(klippy.gcode, 'run_script', dispatch):
+            klippy.run_start()
+        self.assertEqual(klippy.status()['state'], 'paused')
+        self.assertEqual(klippy.dispatched, ['; first'])
+        self.assertIsNone(klippy.sd.work_timer)
+        self.assertIsNotNone(klippy.sd.current_file)
+
+    def test_paused_signed_job_rejects_replacement_until_complete(self):
+        k = self.klippy
+        self.pause_job(k)
+        previous = k.sd.current_file
+        position = k.sd.file_position
+        receipt = k.status()['anyraid_start_receipt']
+        (self.gcode_dir / 'next.gcode').write_bytes(b'; next\n')
+        next_intent = self.intent(taskId='task-2')
+        with self.assertRaises(CommandError):
+            k.submit(next_intent)
+        for command in ('M23 next.gcode',
+                        'SDCARD_PRINT_FILE FILENAME=next.gcode'):
+            with self.assertRaises(CommandError):
+                GCodeDispatch.run_script(k.gcode, command)
+        self.assertIs(k.sd.current_file, previous)
+        self.assertFalse(previous.closed)
+        self.assertEqual(k.sd.file_position, position)
+        self.assertEqual(k.status()['anyraid_start_receipt'], receipt)
+        GCodeDispatch.run_script(k.gcode, 'RESUME')
+        k.run_start()
+        self.assertEqual(k.dispatched, ['; first', '; last'])
+        self.assertEqual(k.status()['state'], 'complete')
+        self.assertEqual(k.status()['anyraid_start_receipt'], receipt)
+        self.assertEqual(k.print_updates[-1]['print_stats']['state'],
+                         'complete')
+        with self.assertRaises(CommandError):
+            GCodeDispatch.run_script(k.gcode, 'M24')
+        k.submit(next_intent)
+        status = k.run_start()
+        self.assertEqual(status['anyraid_start_receipt']['startId'],
+                         next_intent['startId'])
+
+    def test_signed_start_protects_paused_ordinary_job(self):
+        k = self.klippy
+        self.pause_job(k, signed=False)
+        next_intent = self.intent(taskId='task-2')
+        with self.assertRaises(CommandError):
+            k.submit(next_intent)
+        self.assertEqual(k.status()['state'], 'paused')
+        self.assertIsNone(k.status()['anyraid_start_receipt'])
+        GCodeDispatch.run_script(k.gcode, 'CANCEL_PRINT')
+        self.assertEqual(k.status()['state'], 'cancelled')
+        k.submit(next_intent)
+        self.assertIsNotNone(k.run_start()['anyraid_start_receipt'])
+
+    def test_m25_signed_cancel_closes_snapshot_before_another_start(self):
+        k = self.klippy
+        self.pause_job(k, command='M25')
+        previous = k.sd.current_file
+        receipt = k.status()['anyraid_start_receipt']
+        with self.assertRaises(CommandError):
+            k.submit(self.intent(taskId='task-2'))
+        GCodeDispatch.run_script(k.gcode, 'CANCEL_PRINT')
+        self.assertTrue(previous.closed)
+        self.assertIsNone(k.sd.current_file)
+        self.assertEqual(k.status()['state'], 'cancelled')
+        self.assertEqual(k.status()['anyraid_start_receipt'], receipt)
+        self.assertEqual(k.print_updates[-1]['print_stats']['state'],
+                         'cancelled')
+        with self.assertRaises(CommandError):
+            GCodeDispatch.run_script(k.gcode, 'M24')
+        self.assertIsNone(k.sd.work_timer)
+        self.assertEqual(k.dispatched, ['; first'])
+        (self.gcode_dir / 'next.gcode').write_bytes(b'; next\n')
+        GCodeDispatch.run_script(k.gcode,
+                                 'SDCARD_PRINT_FILE FILENAME=next.gcode')
+        self.assertIsNone(k.run_start()['anyraid_start_receipt'])
+        self.assertEqual(k.dispatched, ['; first', '; next'])
+
+    def test_ordinary_to_ordinary_selection_is_unchanged(self):
+        (self.gcode_dir / 'next.gcode').write_bytes(b'; next\n')
+        disabled = self.new_klippy(enabled=False)
+        for k in (self.klippy, disabled):
+            self.pause_job(k, signed=False)
+            GCodeDispatch.run_script(k.gcode, 'M26 S0')
+            self.assertEqual(k.sd.file_position, 0)
+            GCodeDispatch.run_script(k.gcode, 'M23 next.gcode')
+            GCodeDispatch.run_script(k.gcode, 'M24')
+            k.run_start()
+            self.assertEqual(k.dispatched, ['; first', '; next'])
+            self.assertIsNone(k.status().get('anyraid_start_receipt'))
+        self.assertNotIn('anyraid_start_receipt', disabled.status())
+
+    def test_signed_m24_resumes_only_at_the_pause_position(self):
+        k = self.klippy
+        self.pause_job(k, command='M25')
+        receipt = k.status()['anyraid_start_receipt']
+        position = k.sd.file_position
+        self.assertGreater(position, 0)
+        with self.assertRaises(CommandError):
+            GCodeDispatch.run_script(k.gcode, 'M26 S0')
+        self.assertEqual(k.sd.file_position, position)
+        GCodeDispatch.run_script(k.gcode, 'M24')
+        k.run_start()
+        self.assertEqual(k.dispatched, ['; first', '; last'])
+        self.assertEqual(k.status()['state'], 'complete')
+        self.assertEqual(k.status()['anyraid_start_receipt'], receipt)
+
+    def test_signed_error_cannot_be_restarted_with_m24(self):
+        k = self.klippy
+        k.submit(self.intent())
+        k.sd.on_error_gcode = SimpleNamespace(render=lambda: '')
+
+        def fail(line):
+            if line:
+                raise CommandError('Offline command failed')
+
+        with patch.object(k.gcode, 'run_script', fail):
+            k.run_start()
+        receipt = k.status()['anyraid_start_receipt']
+        self.assertIsNotNone(receipt)
+        with self.assertRaises(CommandError):
+            GCodeDispatch.run_script(k.gcode, 'M24')
+        self.assertIsNone(k.sd.work_timer)
+        self.assertEqual(k.status()['state'], 'error')
+        self.assertEqual(k.status()['anyraid_start_receipt'], receipt)
+        k.submit(self.intent(taskId='task-2'))
+        self.assertNotEqual(k.run_start()['anyraid_start_receipt'], receipt)
+
+    def test_pause_during_stream_wrapping_or_previous_close(self):
+        # Use the actual I/O proxy without loading the native worker.
+        with patch.dict(sys.modules, {'chelper': SimpleNamespace()}):
+            from extras.aio_executor import WrapperAIO
+        (self.gcode_dir / 'old.gcode').write_bytes(b'; old\n')
+        for method in ('readable', 'tell', 'close'):
+            with self.subTest(method=method):
+                k = self.new_klippy()
+                pause = self.install_pause_resume(k)
+                executor = k.sd.executor
+                executor.wrap_obj = lambda obj: WrapperAIO(executor, obj)
+
+                def submit(fn, *args, **kwargs):
+                    if (k.sd.preparing_screen_start
+                            and fn.__name__ == method):
+                        pause.send_pause_command()
+                    return fn(*args, **kwargs)
+
+                executor.submit = submit
+                if method == 'close':
+                    GCodeDispatch.run_script(k.gcode, 'M23 old.gcode')
+                with self.assertRaises(CommandError):
+                    k.submit(self.intent(taskId=method))
+                self.assertTrue(pause.pause_command_sent)
+                self.assertIsNone(k.sd.current_file)
+                self.assertIsNone(k.sd.work_timer)
+                self.assertIsNone(k.status()['anyraid_start_receipt'])
+                self.assertEqual(k.dispatched, [])
+
+    def test_selection_during_prepare_wins_but_is_not_a_paused_job(self):
+        k = self.klippy
+        (self.gcode_dir / 'next.gcode').write_bytes(b'; next\n')
+        prepare = k.sd.screen_start_receipt.prepare
+
+        def prepare_then_select(*args):
+            prepared = prepare(*args)
+            GCodeDispatch.run_script(k.gcode, 'M23 next.gcode')
+            return prepared
+
+        with patch.object(k.sd.screen_start_receipt, 'prepare',
+                          prepare_then_select):
+            with self.assertRaises(CommandError):
+                k.submit(self.intent())
+        self.assertEqual(k.status()['filename'], 'next.gcode')
+        self.assertEqual(k.status()['state'], 'standby')
+        self.assertIsNone(k.sd.work_timer)
+        k.submit(self.intent(taskId='task-2'))
+        self.assertIsNotNone(k.run_start()['anyraid_start_receipt'])
+        self.assertEqual(k.dispatched, ['; original file'])
+
     def test_receipt_binds_executed_snapshot_and_ordinary_start_clears_it(self):
         import base64
         from libnacl.sign import Verifier

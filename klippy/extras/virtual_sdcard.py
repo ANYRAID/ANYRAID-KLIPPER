@@ -134,6 +134,12 @@ class VirtualSD:
             return 0.
     def is_active(self):
         return self.work_timer is not None
+    def is_paused(self, signed_only=False):
+        # A selected file may be idle. A paused worker still owns its file.
+        return (self.current_file is not None
+                and self.print_stats.state == 'paused'
+                and (not signed_only
+                     or self.print_stats.screen_start_receipt is not None))
     def do_pause(self):
         self.invalidate_screen_start()
         if self.work_timer is not None:
@@ -143,6 +149,9 @@ class VirtualSD:
     def do_resume(self):
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
+        if (self.print_stats.screen_start_receipt is not None
+                and not self.is_paused()):
+            raise self.gcode.error("Signed SD job is not paused")
         self.invalidate_screen_start()
         self.must_pause_work = False
         self.work_timer = self.reactor.register_timer(
@@ -156,6 +165,8 @@ class VirtualSD:
             self.current_file = None
             self.print_stats.note_cancel()
         self.file_position = self.file_size = 0
+        if self.print_stats.screen_start_receipt is not None:
+            self.printer.send_event("virtual_sdcard:screen_status_changed")
     # G-Code commands
     def cmd_error(self, gcmd):
         raise gcmd.error("SD write not supported")
@@ -163,6 +174,8 @@ class VirtualSD:
         self.invalidate_screen_start()
         if self.current_file is not None:
             self.do_pause()
+        # Closing a selected file may yield to a pause event.
+        serial = self.screen_start_serial
         if self.current_file is not None:
             self.current_file.close()
             self.current_file = None
@@ -170,6 +183,7 @@ class VirtualSD:
         self.file_position = self.file_size = 0
         self.print_stats.reset()
         self.printer.send_event("virtual_sdcard:reset_file")
+        return serial
     cmd_SDCARD_RESET_FILE_help = "Clears a loaded SD File. Stops the print "\
         "if necessary"
     def cmd_SDCARD_RESET_FILE(self, gcmd):
@@ -180,7 +194,7 @@ class VirtualSD:
     cmd_SDCARD_PRINT_FILE_help = "Loads a SD file and starts the print.  May "\
         "include files in subdirectories."
     def cmd_SDCARD_PRINT_FILE(self, gcmd):
-        if self.work_timer is not None:
+        if self.is_active() or self.is_paused(signed_only=True):
             raise gcmd.error("SD busy")
         self._reset_file()
         filename = gcmd.get("FILENAME")
@@ -188,13 +202,15 @@ class VirtualSD:
             filename = filename[1:]
         self._load_file(gcmd, filename, check_subdirs=True)
         self.do_resume()
-    def _check_screen_start_ready(self):
+    def _check_screen_start_ready(self, serial=None):
         command = self.gcode.gcode_handlers.get('SDCARD_PRINT_FILE')
         if (not self.gcode.is_printer_ready
                 or command is not self.standard_print_handler):
             raise self.gcode.error("Screen start requires standard virtual SD")
-        if self.work_timer is not None:
+        if self.is_active() or self.is_paused():
             raise self.gcode.error("SD busy")
+        if serial is not None and serial != self.screen_start_serial:
+            raise self.gcode.error("Virtual SD changed during start")
     def invalidate_screen_start(self):
         self.screen_start_serial += 1
     def start_with_screen_intent(self, intent):
@@ -210,16 +226,17 @@ class VirtualSD:
             snapshot, size = self.executor.submit(
                 self.screen_start_receipt.prepare, intent, VALID_GCODE_EXTS)
             filename = intent['filename']
+            # Stream construction performs asynchronous I/O. Recheck the
+            # original selection after wrapping and before replacing it.
+            selected_file = io.TextIOWrapper(
+                io.BufferedReader(self.executor.wrap_obj(snapshot)),
+                encoding='utf-8', newline='')
             with self.gcode.get_mutex():
-                self._check_screen_start_ready()
-                if serial != self.screen_start_serial:
-                    raise self.gcode.error("Virtual SD changed during start")
+                self._check_screen_start_ready(serial)
                 self.screen_start_receipt.check_expiry(intent)
-                selected_file = io.TextIOWrapper(
-                    io.BufferedReader(self.executor.wrap_obj(snapshot)),
-                    encoding='utf-8', newline='')
-                self._reset_file()
-                self._check_screen_start_ready()
+                reset_serial = self._reset_file()
+                self._check_screen_start_ready(reset_serial)
+                self.screen_start_receipt.check_expiry(intent)
                 gcmd = self.gcode.create_gcode_command(
                     'SDCARD_PRINT_FILE', 'SDCARD_PRINT_FILE', {})
                 self._select_file(gcmd, filename,
@@ -246,7 +263,7 @@ class VirtualSD:
         gcmd.respond_raw("SD card ok")
     def cmd_M23(self, gcmd):
         # Select SD file
-        if self.work_timer is not None:
+        if self.is_active() or self.is_paused(signed_only=True):
             raise gcmd.error("SD busy")
         self._reset_file()
         filename = gcmd.get_raw_command_parameters().strip()
@@ -291,6 +308,8 @@ class VirtualSD:
         # Set SD position
         if self.work_timer is not None:
             raise gcmd.error("SD busy")
+        if self.print_stats.screen_start_receipt is not None:
+            raise gcmd.error("Cannot seek in a signed SD job")
         pos = gcmd.get_int('S', minval=0)
         self.invalidate_screen_start()
         self.file_position = pos
@@ -421,7 +440,7 @@ class VirtualSD:
             self.print_stats.note_pause()
         else:
             self.print_stats.note_complete()
-        if intent is not None:
+        if self.print_stats.screen_start_receipt is not None:
             self.printer.send_event("virtual_sdcard:screen_status_changed")
         return self.reactor.NEVER
 

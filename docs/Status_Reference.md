@@ -425,8 +425,9 @@ defined):
 - `anyraid_start_receipt`: With SCREEN start receipts enabled under
   [virtual_sdcard](Config_Reference.md#virtual_sdcard), this is the signed
   receipt of the current verified start. The value becomes available at the
-  first software printing transition and clears when the file selection
-  resets. Ordinary starts have a null value. The receipt authenticates
+  first software printing transition. It stays the same across pauses,
+  resumes, completion and cancellation until file selection resets.
+  Ordinary starts have a null value. The receipt authenticates
   admission of the verified file bytes to the virtual SD worker.
 
 ## probe
