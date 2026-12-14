@@ -1699,9 +1699,21 @@ A signed launch requires an idle virtual SD card. A file selected with
 `M23` but never started is idle. A paused job retains its file and blocks
 signed launches. During a paused signed job, `M23` and `SDCARD_PRINT_FILE`
 also reject file replacement. Resume the current job or explicitly cancel
-it before starting another. With [pause_resume](#pause_resume) enabled,
-`CANCEL_PRINT` closes a signed job paused with either `PAUSE` or `M25`.
-Signed jobs resume only from the saved pause position. `M26` cannot change
+it before starting another.
+
+With [pause_resume](#pause_resume) enabled, a pending pause event or
+an outstanding `PAUSE` blocks signed starts even if print statistics show
+standby. If a pause interrupts a signed start before printing, verify
+that there is no active job and explicitly clear the pause with
+`CLEAR_PAUSE` or cancel with `CANCEL_PRINT` before starting a new task.
+`RESUME` cannot restore a discarded signed job's saved position.
+
+For a signed job paused with `PAUSE`, use `RESUME` to restore the saved
+state. `M24` and `CLEAR_PAUSE` are rejected while that job is paused.
+For a signed job paused with `M25`, use `M24`, including on installations
+without `pause_resume`. When available, `CANCEL_PRINT` closes a signed
+job paused by either method. Signed jobs resume only from the saved
+pause position. `M26` cannot change
 that position and `M24` cannot restart a cancelled, failed or completed job.
 File selection and seeking between ordinary jobs retain their existing
 behavior.

@@ -140,6 +140,15 @@ class VirtualSD:
                 and self.print_stats.state == 'paused'
                 and (not signed_only
                      or self.print_stats.screen_start_receipt is not None))
+    def is_screen_print(self):
+        if self.is_active():
+            return (self.current_file is not None
+                    and (self.pending_screen_start is not None
+                         or self.print_stats.screen_start_receipt is not None))
+        return self.preparing_screen_start
+    def _pause_requested(self):
+        pause = self.printer.lookup_object('pause_resume', None)
+        return pause is not None and pause.pause_requested()
     def do_pause(self):
         self.invalidate_screen_start()
         if self.work_timer is not None:
@@ -207,7 +216,7 @@ class VirtualSD:
         if (not self.gcode.is_printer_ready
                 or command is not self.standard_print_handler):
             raise self.gcode.error("Screen start requires standard virtual SD")
-        if self.is_active() or self.is_paused():
+        if self.is_active() or self.is_paused() or self._pause_requested():
             raise self.gcode.error("SD busy")
         if serial is not None and serial != self.screen_start_serial:
             raise self.gcode.error("Virtual SD changed during start")
@@ -300,6 +309,8 @@ class VirtualSD:
         self.print_stats.set_current_file(filename)
     def cmd_M24(self, gcmd):
         # Start/resume SD print
+        if self.is_paused(signed_only=True) and self._pause_requested():
+            raise gcmd.error("Signed SD job requires RESUME")
         self.do_resume()
     def cmd_M25(self, gcmd):
         # Pause SD print
@@ -329,6 +340,7 @@ class VirtualSD:
     # Background work timer
     def _discard_screen_start(self):
         snapshot = self.current_file
+        self.pending_screen_start = None
         self.current_file = self.current_file_path = None
         self.file_position = self.file_size = 0
         self.work_timer = None
@@ -337,7 +349,6 @@ class VirtualSD:
         logging.info("Starting SD card print (position %d)", self.file_position)
         self.reactor.unregister_timer(self.work_timer)
         intent = self.pending_screen_start
-        self.pending_screen_start = None
         try:
             self.current_file.seek(self.file_position)
         except:
@@ -359,6 +370,7 @@ class VirtualSD:
             # Let existing subscriptions observe the real selected-file state
             # before entering printing, even between periodic status samples.
             self.printer.send_event("virtual_sdcard:screen_status_changed")
+            self.pending_screen_start = None
         self.print_stats.note_start()
         if intent is not None:
             try:

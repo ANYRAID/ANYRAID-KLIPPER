@@ -258,17 +258,19 @@ class ScreenStartReceiptTest(unittest.TestCase):
         config = SimpleNamespace(get_printer=lambda: klippy.printer,
                                  getfloat=lambda name, default: default)
         pause = pause_resume.PauseResume(config)
+        klippy.printer.objects['pause_resume'] = pause
         pause.handle_connect()
         # Keep position save/restore commands out of the offline worker.
         klippy.gcode.run_script_from_command = lambda _: None
         return pause
 
-    def pause_job(self, klippy, signed=True, command='PAUSE'):
-        self.install_pause_resume(klippy)
+    def pause_job(self, klippy, signed=True, command='PAUSE', install=True):
+        if install:
+            self.install_pause_resume(klippy)
         self.contents = b'; first\n' + command.encode() + b'\n; last\n'
         self.path.write_bytes(self.contents)
         if signed:
-            klippy.submit(self.intent())
+            klippy.submit(self.intent(taskId=str(uuid.uuid4())))
         else:
             GCodeDispatch.run_script(klippy.gcode,
                                      'SDCARD_PRINT_FILE FILENAME='
@@ -332,6 +334,106 @@ class ScreenStartReceiptTest(unittest.TestCase):
         k.submit(next_intent)
         self.assertIsNotNone(k.run_start()['anyraid_start_receipt'])
 
+    def test_pause_before_or_during_start_blocks_next_signed_job(self):
+        for stage in ('idle', 'event', 'prepare', 'scheduled'):
+            with self.subTest(stage=stage):
+                k = self.new_klippy()
+                pause = self.install_pause_resume(k)
+                commands = []
+                k.gcode.run_script_from_command = commands.append
+                first = self.intent(taskId=stage)
+                if stage == 'idle':
+                    GCodeDispatch.run_script(k.gcode, 'PAUSE')
+                elif stage == 'scheduled':
+                    k.submit(first)
+                    k.reactor.paused = lambda: k.sd.work_timer(
+                        k.reactor.monotonic())
+                    GCodeDispatch.run_script(k.gcode, 'PAUSE')
+                else:
+                    issuer = k.sd.screen_start_receipt
+                    prepare = issuer.prepare
+
+                    def interrupt(*args):
+                        prepared = prepare(*args)
+                        if stage == 'event':
+                            pause.send_pause_command()
+                        else:
+                            GCodeDispatch.run_script(k.gcode, 'PAUSE')
+                        return prepared
+
+                    with patch.object(issuer, 'prepare', interrupt):
+                        with self.assertRaises(CommandError):
+                            k.submit(first)
+                self.assertTrue(pause.pause_command_sent)
+                self.assertEqual(pause.is_paused, stage != 'event')
+                self.assertEqual(k.status()['state'], 'standby')
+                with self.assertRaises(CommandError):
+                    k.submit(self.intent(taskId=stage + '-blocked'))
+                if stage in ('prepare', 'scheduled'):
+                    with self.assertRaises(CommandError):
+                        GCodeDispatch.run_script(k.gcode, 'RESUME')
+                    self.assertEqual(len(commands), 1)
+                self.assertIsNone(k.sd.current_file)
+                self.assertIsNone(k.sd.work_timer)
+                self.assertIsNone(k.status()['anyraid_start_receipt'])
+                self.assertEqual(k.dispatched, [])
+                GCodeDispatch.run_script(k.gcode, 'CLEAR_PAUSE')
+                k.submit(self.intent(taskId=stage + '-fresh'))
+                self.assertIsNotNone(k.run_start()['anyraid_start_receipt'])
+                self.assertEqual(k.dispatched, ['; original file'])
+
+    def test_signed_pause_requires_saved_state_resume(self):
+        k = self.klippy
+        self.pause_job(k)
+        pause = k.printer.objects['pause_resume']
+        receipt = k.status()['anyraid_start_receipt']
+        for command in ('M24', 'CLEAR_PAUSE'):
+            with self.assertRaises(CommandError):
+                GCodeDispatch.run_script(k.gcode, command)
+        pause.send_resume_command()
+        self.assertIsNone(k.sd.work_timer)
+        self.assertEqual(k.status()['state'], 'paused')
+        self.assertTrue(pause.is_paused)
+        commands = []
+        k.gcode.run_script_from_command = commands.append
+        GCodeDispatch.run_script(k.gcode, 'RESUME')
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0].startswith('RESTORE_GCODE_STATE '))
+        k.run_start()
+        self.assertEqual(k.dispatched, ['; first', '; last'])
+        self.assertEqual(k.status()['anyraid_start_receipt'], receipt)
+
+    def test_signed_pause_cancel_and_reset(self):
+        for cancel in (True, False):
+            k = self.new_klippy()
+            self.pause_job(k)
+            commands = []
+            k.gcode.run_script_from_command = commands.append
+            if cancel:
+                GCodeDispatch.run_script(k.gcode, 'CANCEL_PRINT')
+                self.assertEqual(k.status()['state'], 'cancelled')
+            else:
+                GCodeDispatch.run_script(k.gcode, 'SDCARD_RESET_FILE')
+                with self.assertRaises(CommandError):
+                    GCodeDispatch.run_script(k.gcode, 'RESUME')
+                with self.assertRaises(CommandError):
+                    k.submit(self.intent(taskId='blocked'))
+                GCodeDispatch.run_script(k.gcode, 'CLEAR_PAUSE')
+            self.assertEqual(commands, [])
+            self.assertIsNone(k.sd.current_file)
+            self.assertIsNone(k.sd.work_timer)
+            self.assertEqual(k.dispatched, ['; first'])
+            k.submit(self.intent(taskId='next-' + str(cancel)))
+            self.assertIsNotNone(k.run_start()['anyraid_start_receipt'])
+
+    def test_signed_m25_without_pause_resume(self):
+        k = self.klippy
+        self.pause_job(k, command='M25', install=False)
+        GCodeDispatch.run_script(k.gcode, 'M24')
+        k.run_start()
+        self.assertEqual(k.status()['state'], 'complete')
+        self.assertEqual(k.dispatched, ['; first', '; last'])
+
     def test_m25_signed_cancel_closes_snapshot_before_another_start(self):
         k = self.klippy
         self.pause_job(k, command='M25')
@@ -379,6 +481,12 @@ class ScreenStartReceiptTest(unittest.TestCase):
         with self.assertRaises(CommandError):
             GCodeDispatch.run_script(k.gcode, 'M26 S0')
         self.assertEqual(k.sd.file_position, position)
+        commands = []
+        k.gcode.run_script_from_command = commands.append
+        GCodeDispatch.run_script(k.gcode, 'PAUSE')
+        GCodeDispatch.run_script(k.gcode, 'RESUME')
+        self.assertEqual(commands, [])
+        self.assertIsNone(k.sd.work_timer)
         GCodeDispatch.run_script(k.gcode, 'M24')
         k.run_start()
         self.assertEqual(k.dispatched, ['; first', '; last'])
@@ -560,9 +668,7 @@ class ScreenStartReceiptTest(unittest.TestCase):
         self.assertEqual(self.klippy.dispatched, [])
 
     def test_cancel_during_prepare_prevents_later_start(self):
-        pause = object.__new__(pause_resume.PauseResume)
-        pause.v_sd = self.klippy.sd
-        pause.sd_paused = False
+        pause = self.install_pause_resume(self.klippy)
         prepare = self.klippy.sd.screen_start_receipt.prepare
 
         def prepare_then_cancel(*args):
