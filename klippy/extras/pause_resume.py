@@ -13,6 +13,7 @@ class PauseResume:
         self.is_paused = False
         self.sd_paused = False
         self.pause_command_sent = False
+        self.screen_pause = False
         self.printer.register_event_handler("klippy:connect",
                                             self.handle_connect)
         self.gcode.register_command("PAUSE", self.cmd_PAUSE,
@@ -44,28 +45,40 @@ class PauseResume:
         }
     def is_sd_active(self):
         return self.v_sd is not None and self.v_sd.is_active()
+    def pause_requested(self):
+        return self.screen_pause or self.pause_command_sent or self.is_paused
     def send_pause_command(self):
         # This sends the appropriate pause command from an event.  Note
         # the difference between pause_command_sent and is_paused, the
         # module isn't officially paused until the PAUSE gcode executes.
         if not self.pause_command_sent:
+            # Claim a signed pause before do_pause() yields to the worker.
+            self.screen_pause = (self.v_sd is not None
+                                 and self.v_sd.is_screen_print())
             if self.is_sd_active():
                 # Printing from virtual sd, run pause command
                 self.sd_paused = True
                 self.v_sd.do_pause()
             else:
                 self.sd_paused = False
+                if self.v_sd is not None:
+                    self.v_sd.invalidate_screen_start()
                 self.gcode.respond_info("action:paused")
             self.pause_command_sent = True
     cmd_PAUSE_help = ("Pauses the current print")
     def cmd_PAUSE(self, gcmd):
-        if self.is_paused:
+        if (self.is_paused or (not self.screen_pause and self.v_sd is not None
+                               and self.v_sd.is_paused(signed_only=True))):
             gcmd.respond_info("Print already paused")
             return
         self.send_pause_command()
         self.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=PAUSE_STATE")
         self.is_paused = True
-    def send_resume_command(self):
+    def send_resume_command(self, restored=False):
+        if not restored and (self.screen_pause
+                             or (self.v_sd is not None
+                                 and self.v_sd.is_paused(signed_only=True))):
+            return
         if self.sd_paused:
             # Printing from virtual sd, run pause command
             self.v_sd.do_resume()
@@ -73,26 +86,41 @@ class PauseResume:
         else:
             self.gcode.respond_info("action:resumed")
         self.pause_command_sent = False
+        self.screen_pause = False
     cmd_RESUME_help = ("Resumes the print from a pause")
     def cmd_RESUME(self, gcmd):
         if not self.is_paused:
             gcmd.respond_info("Print is not paused, resume aborted")
             return
+        # A pause during admission may have discarded the signed file.
+        # Check before restoring the saved position with MOVE=1.
+        if self.screen_pause and (self.is_sd_active() or not self.sd_paused
+                                  or not self.v_sd.is_paused(signed_only=True)):
+            raise gcmd.error("No paused signed SD job to resume")
         velocity = gcmd.get_float('VELOCITY', self.recover_velocity)
         self.gcode.run_script_from_command(
             "RESTORE_GCODE_STATE NAME=PAUSE_STATE MOVE=1 MOVE_SPEED=%.4f"
             % (velocity))
-        self.send_resume_command()
+        self.send_resume_command(restored=True)
         self.is_paused = False
     cmd_CLEAR_PAUSE_help = (
         "Clears the current paused state without resuming the print")
     def cmd_CLEAR_PAUSE(self, gcmd):
+        if self.screen_pause:
+            if ((self.is_sd_active() and self.v_sd.is_screen_print())
+                    or self.v_sd.is_paused(signed_only=True)):
+                raise gcmd.error("Resume or cancel the signed SD job first")
+            self.screen_pause = self.sd_paused = False
         self.is_paused = self.pause_command_sent = False
     cmd_CANCEL_PRINT_help = ("Cancel the current print")
     def cmd_CANCEL_PRINT(self, gcmd):
-        if self.is_sd_active() or self.sd_paused:
+        if (self.is_sd_active() or self.sd_paused
+                or (self.v_sd is not None
+                    and self.v_sd.is_paused(signed_only=True))):
             self.v_sd.do_cancel()
         else:
+            if self.v_sd is not None:
+                self.v_sd.invalidate_screen_start()
             gcmd.respond_info("action:cancel")
         self.cmd_CLEAR_PAUSE(gcmd)
 

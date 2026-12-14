@@ -1656,6 +1656,68 @@ path:
 #   run TURN_OFF_HEATERS.
 ```
 
+The ANYRAID history receipt integration is optional and uses the standard
+virtual SD start path on Linux with Python 3. In the Klippy environment it requires
+`libnacl==2.1.0` and the system libsodium library. Enable the following options
+only when Moonraker and SCREEN are configured to use the same history
+authority.
+
+```
+#screen_start_receipts: False
+#   Enable signed SCREEN print admission and start receipts.
+#screen_start_origin:
+#   The history authority origin in canonical http://127.0.0.1:<port> form.
+#screen_start_authority_key_id:
+#   The lowercase SHA-256 digest of the Moonraker proof key's DER SPKI.
+#screen_start_dispatch_public_key:
+#   The SCREEN intent verification key as 64 lowercase hexadecimal digits
+#   encoding the raw Ed25519 public key.
+#screen_start_signing_key:
+#   Absolute path to the separate Klippy Ed25519 receipt signing seed. The
+#   seed is 64 lowercase hexadecimal digits followed by an optional newline.
+#   Klippy must own the regular file with no group or other permissions.
+#screen_start_state_dir:
+#   Absolute path to a persistent directory owned by the Klippy service user
+#   with mode 0700. The directory must be outside the uploaded G-code tree.
+#   It stores consumed intent identifiers and anonymous print snapshots.
+```
+
+Keep the state directory and its database across restarts, and preserve
+consumption records during backup and restore. Klippy rejects signed launches
+if the live database is removed or replaced. If the ledger is lost or a
+backup can omit consumed intents, rotate the SCREEN dispatch key before
+re-enabling signed launches. A rollback while an earlier intent is still
+valid can otherwise reopen its one-shot admission after restart.
+
+An unsuccessful launch may consume its intent. A retry requires a new task.
+Choose a local filesystem with space for a complete copy of the print file
+and keep the system clock synchronized with SCREEN. A macro replacement for
+`SDCARD_PRINT_FILE` is incompatible with signed admission. Use a standard
+virtual SD command on printers configured for receipts.
+
+A signed launch requires an idle virtual SD card. A file selected with
+`M23` but never started is idle. A paused job retains its file and blocks
+signed launches. During a paused signed job, `M23` and `SDCARD_PRINT_FILE`
+also reject file replacement. Resume the current job or explicitly cancel
+it before starting another.
+
+With [pause_resume](#pause_resume) enabled, a pending pause event or
+an outstanding `PAUSE` blocks signed starts even if print statistics show
+standby. If a pause interrupts a signed start before printing, verify
+that there is no active job and explicitly clear the pause with
+`CLEAR_PAUSE` or cancel with `CANCEL_PRINT` before starting a new task.
+`RESUME` cannot restore a discarded signed job's saved position.
+
+For a signed job paused with `PAUSE`, use `RESUME` to restore the saved
+state. `M24` and `CLEAR_PAUSE` are rejected while that job is paused.
+For a signed job paused with `M25`, use `M24`, including on installations
+without `pause_resume`. When available, `CANCEL_PRINT` closes a signed
+job paused by either method. Signed jobs resume only from the saved
+pause position. `M26` cannot change
+that position and `M24` cannot restart a cancelled, failed or completed job.
+File selection and seeking between ordinary jobs retain their existing
+behavior.
+
 ### [sdcard_loop]
 
 Some printers with stage-clearing features, such as a part ejector or
