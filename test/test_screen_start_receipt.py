@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import time
@@ -18,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'klippy'))
 
 from gcode import CommandError, GCodeDispatch
 from extras import pause_resume, print_stats, screen_start_receipt
-from extras import virtual_sdcard
+from extras import screen_cancel_receipt, virtual_sdcard
 from webhooks import GCodeHelper, QueryStatusHelper, WebRequest, WebRequestError
 
 
@@ -288,6 +289,106 @@ class ScreenStartReceiptTest(unittest.TestCase):
         self.assertEqual(klippy.dispatched, ['; first'])
         self.assertIsNone(klippy.sd.work_timer)
         self.assertIsNotNone(klippy.sd.current_file)
+
+    def signed_cancel(self, **changes):
+        start = self.klippy.status()['anyraid_start_receipt']
+        request = {
+            'kind': 'isolated_print_control', 'phase': 'before',
+            'action': 'cancel', 'operationId': 'op-1', 'printState': 'paused',
+            'backendEpoch': start['backendEpoch'], 'taskId': start['taskId'],
+            'startId': start['startId'], 'path': start['filename'],
+            'sha256': start['fileSha256'], 'fixtureId': '1' * 64,
+            'sourceEpoch': 'source', 'configDigest': 'a' * 64, **changes}
+        generation = start['databaseGeneration']
+        values = ['screen-loopback-control-dispatch-v1', self.origin,
+                  generation, 'cancel', *sorted(request.items())]
+        payload = json.dumps(values, ensure_ascii=False,
+                             separators=(',', ':')).encode()
+        signature = screen_start_receipt._base64url(
+            self.dispatch.signature(payload))
+        return {'request': request, 'databaseGeneration': generation,
+                'command': 'cancel', 'signature': signature}
+
+    def cancel_journal(self, k):
+        return screen_cancel_receipt.LoopbackCancelJournal(
+            k.printer.lookup_object('pause_resume'), '1' * 64)
+
+    def test_cancel_receipt_uses_original_start_and_survives_restart(self):
+        k = self.klippy
+        self.pause_job(k)
+        journal = self.cancel_journal(k)
+        intent = self.signed_cancel()
+        start_id = intent['request']['startId']
+        with patch.object(k.gcode, 'run_script',
+                          lambda cmd: GCodeDispatch.run_script(k.gcode, cmd)):
+            journal.dispatch(intent)
+        self.assertEqual(k.status()['state'], 'cancelled')
+        receipt = journal.read(start_id, 'op-1')
+        self.assertEqual(receipt['result'], 'handler_returned')
+        self.assertEqual(receipt['issuerEpoch'], journal.epoch)
+        self.assertIsNone(journal.read(start_id, 'other'))
+        self.assertIsNone(journal.read(str(uuid.uuid4()), 'op-1'))
+        k.close()
+        restarted = self.new_klippy()
+        self.install_pause_resume(restarted)
+        reader = self.cancel_journal(restarted)
+        self.assertNotEqual(reader.epoch, journal.epoch)
+        self.assertEqual(reader.read(start_id, 'op-1'), receipt)
+        with self.assertRaises(ValueError):
+            reader.dispatch(intent)
+        self.assertFalse(restarted.dispatched)
+        with sqlite3.connect(reader.issuer.database) as db:
+            receipt['issuerEpoch'] = reader.epoch
+            db.execute('UPDATE screen_cancellations SET receipt=?',
+                       (json.dumps(receipt),))
+        db.close()
+        with self.assertRaises(ValueError):
+            reader.read(start_id, 'op-1')
+
+    def test_cancel_mismatch_and_interruption_never_redispatch(self):
+        k = self.klippy
+        self.pause_job(k)
+        journal = self.cancel_journal(k)
+        intent = self.signed_cancel()
+        start_id = intent['request']['startId']
+        altered = self.signed_cancel()
+        altered['request']['operationId'] = 'another'
+        for wrong in (altered, self.signed_cancel(startId=str(uuid.uuid4())),
+                      self.signed_cancel(backendEpoch='other'),
+                      self.signed_cancel(taskId='other'),
+                      self.signed_cancel(sha256='f' * 64),
+                      self.signed_cancel(fixtureId='b' * 64),
+                      dict(intent, databaseGeneration=str(uuid.uuid4()))):
+            with self.assertRaises(ValueError):
+                journal.dispatch(wrong)
+        with patch.object(k.gcode, 'run_script', side_effect=OSError) as call:
+            with self.assertRaises(OSError):
+                journal.dispatch(intent)
+            reopened = self.cancel_journal(k)
+            for replay in (intent, self.signed_cancel(operationId='op-2')):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    reopened.dispatch(replay)
+            call.assert_called_once_with('CANCEL_PRINT')
+        self.assertIsNone(reopened.read(start_id, 'op-1'))
+        GCodeDispatch.run_script(k.gcode, 'CANCEL_PRINT')
+        self.assertIsNone(reopened.read(start_id, 'op-1'))
+
+    def test_cancel_interrupted_after_handler_has_no_receipt(self):
+        k = self.klippy
+        self.pause_job(k)
+        journal = self.cancel_journal(k)
+        intent = self.signed_cancel()
+
+        def interrupted(cmd):
+            GCodeDispatch.run_script(k.gcode, cmd)
+            raise OSError('interrupted before commit')
+
+        with patch.object(k.gcode, 'run_script', interrupted):
+            with self.assertRaises(OSError):
+                journal.dispatch(intent)
+        self.assertEqual(k.status()['state'], 'cancelled')
+        self.assertIsNone(self.cancel_journal(k).read(
+            intent['request']['startId'], 'op-1'))
 
     def test_paused_signed_job_rejects_replacement_until_complete(self):
         k = self.klippy

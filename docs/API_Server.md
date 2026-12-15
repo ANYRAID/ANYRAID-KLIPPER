@@ -273,6 +273,22 @@ signs the first eight fields with the distinct Klippy receipt key and domain
 printing state. Existing `print_stats` subscriptions receive that transition
 and its `anyraid_start_receipt` together.
 
+The isolated SCREEN loopback tests also use an internal cancellation
+journal. It registers no webhook and leaves the ordinary cancel endpoint
+unchanged. The journal checks the signed dispatch against the current start,
+then reserves one operation per start in the existing SQLite ledger before
+calling the cancel handler. A reservation without a committed receipt blocks
+replay even after a restart.
+
+Once the handler returns and the same virtual SD job reports cancellation,
+Klippy signs the eight start receipt fields followed by `operationId`,
+`intentSha256`, `issuerEpoch` and `result` using the domain
+`screen-history-cancel-receipt-v1` followed by a zero byte. The digest covers
+the signed cancel message and the epoch identifies the loopback journal
+instance. A read verifies the stored signature without calling the handler.
+The only result, `handler_returned`, leaves motion, heat targets and cleanup
+unverified.
+
 ### gcode/restart
 
 This endpoint allows one to request a restart - it is similar to
