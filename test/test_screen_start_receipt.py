@@ -1,6 +1,8 @@
 # Offline tests of the authenticated virtual SD start boundary.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -9,7 +11,6 @@ import sqlite3
 import sys
 import tempfile
 import time
-from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -207,6 +208,34 @@ def make_klippy(gcode_dir, state_dir, seed_path, origin, authority_key_id,
                          authority_key_id, dispatch_public_key, enabled)
 
 
+class OfflineCancelDevice:
+    def __init__(self, start_id, epoch):
+        self.state = {
+            'startId': start_id, 'deviceEpoch': epoch, 'owner': None,
+            'generation': 7, 'retiredGeneration': None,
+            'moving': True, 'pending': 3, 'inFlight': 1, 'residual': 0,
+            'targets': {'extruder': 255, 'heater_bed': 85},
+            'normalCancel': False, 'onErrorGcode': False,
+            'cleanupCount': 0, 'cleanupId': None}
+
+    def snapshot(self):
+        return dict(self.state)
+
+    def claim(self, owner):
+        self.state['owner'] = owner
+
+    def fence(self):
+        self.state.update(generation=8, retiredGeneration=7, moving=False,
+                          pending=0, inFlight=0)
+
+    def clear(self):
+        self.state['targets'] = {'extruder': 0, 'heater_bed': 0}
+
+    def cleanup(self, submission):
+        self.state['cleanupCount'] += 1
+        self.state['cleanupId'] = submission
+
+
 class ScreenStartReceiptTest(unittest.TestCase):
     def setUp(self):
         from libnacl.sign import Signer
@@ -290,7 +319,7 @@ class ScreenStartReceiptTest(unittest.TestCase):
         self.assertIsNone(klippy.sd.work_timer)
         self.assertIsNotNone(klippy.sd.current_file)
 
-    def signed_cancel(self, **changes):
+    def signed_cancel(self, command='cancel', **changes):
         start = self.klippy.status()['anyraid_start_receipt']
         request = {
             'kind': 'isolated_print_control', 'phase': 'before',
@@ -301,17 +330,289 @@ class ScreenStartReceiptTest(unittest.TestCase):
             'sourceEpoch': 'source', 'configDigest': 'a' * 64, **changes}
         generation = start['databaseGeneration']
         values = ['screen-loopback-control-dispatch-v1', self.origin,
-                  generation, 'cancel', *sorted(request.items())]
+                  generation, command, *sorted(request.items())]
         payload = json.dumps(values, ensure_ascii=False,
                              separators=(',', ':')).encode()
         signature = screen_start_receipt._base64url(
             self.dispatch.signature(payload))
         return {'request': request, 'databaseGeneration': generation,
-                'command': 'cancel', 'signature': signature}
+                'command': command, 'signature': signature}
 
     def cancel_journal(self, k):
         return screen_cancel_receipt.LoopbackCancelJournal(
             k.printer.lookup_object('pause_resume'), '1' * 64)
+
+    def bound_cancel(self):
+        self.klippy = k = self.new_klippy()
+        self.pause_job(k)
+        k.gcode.run_script = lambda cmd: GCodeDispatch.run_script(k.gcode, cmd)
+        journal = self.cancel_journal(k)
+        params = dict(operationId=str(uuid.uuid4()), planDigest='d' * 64,
+                      deviceEpoch=str(uuid.uuid4()))
+        cancel = self.signed_cancel(**params)
+        heat = self.signed_cancel('heat_clear', **params)
+        request = cancel['request']
+        capability = dict(request, kind='isolated_print_control_capability')
+        for key in ('phase', 'action', 'operationId', 'printState'):
+            del capability[key]
+        device = OfflineCancelDevice(request['startId'], params['deviceEpoch'])
+        journal.bind(capability, device)
+        return (journal, device, cancel, heat,
+                (request['startId'], params['operationId']))
+
+    def test_cancel_terminal_both_orders_and_history_only_restart(self):
+        for heat_first in (True, False):
+            journal, device, cancel, heat, ids = self.bound_cancel()
+            if heat_first:
+                journal.heat_clear(heat, device.clear)
+                self.assertIsNone(journal.read(*ids))
+                journal.dispatch(cancel)
+            else:
+                journal.dispatch(cancel)
+                self.assertEqual(journal.read(*ids)['result'],
+                                 'handler_returned')
+                journal.heat_clear(heat, device.clear)
+            self.assertTrue(journal.stop(*ids))
+            submission = str(uuid.uuid4())
+            self.assertTrue(journal.cleanup_before(*ids, submission))
+            self.assertIsNone(journal.read_terminal(*ids))
+            self.assertTrue(journal.cleanup_after(*ids, submission))
+            receipt = journal.read_terminal(*ids)
+            self.assertEqual(journal.safe_now(*ids), receipt)
+            self.assertEqual(receipt['cleanupId'], submission)
+            self.assertEqual(receipt['motion'], 'fenced_stopped')
+            self.assertEqual(receipt['heat'], 'extruder=0,heater_bed=0')
+            self.assertEqual(receipt['residual'], 'none')
+            for key in ('deviceEpoch', 'configDigest', 'planDigest',
+                        'sourceEpoch'):
+                self.assertEqual(receipt[key], cancel['request'][key])
+            handler = journal.read(*ids)
+            for key in screen_cancel_receipt.CANCEL_FIELDS:
+                self.assertEqual(receipt[key], handler[key])
+            values = ['screen-loopback-control-dispatch-v1', self.origin,
+                      heat['databaseGeneration'], 'heat_clear',
+                      *sorted(heat['request'].items())]
+            message = json.dumps(values, ensure_ascii=False,
+                                 separators=(',', ':')).encode()
+            self.assertEqual(receipt['heatIntentSha256'],
+                             hashlib.sha256(message).hexdigest())
+            self.assertNotEqual(receipt['signature'], handler['signature'])
+            self.klippy.close()
+            k = self.new_klippy()
+            self.install_pause_resume(k)
+            reader = self.cancel_journal(k)
+            self.assertEqual(reader.read_terminal(*ids), receipt)
+            self.assertIsNone(reader.read_terminal(ids[0], 'other'))
+            with self.assertRaises(ValueError):
+                reader.safe_now(*ids)
+            with self.assertRaises(ValueError):
+                reader.cleanup_after(*ids, submission)
+            self.assertEqual(device.state['cleanupCount'], 1)
+            receipt['planDigest'] = 'e' * 64
+            with sqlite3.connect(reader.issuer.database) as db:
+                db.execute('UPDATE screen_cancel_boundaries SET terminal=? '
+                           'WHERE start_id=?', (json.dumps(receipt), ids[0]))
+            db.close()
+            with self.assertRaises(ValueError):
+                reader.read_terminal(*ids)
+
+    def test_cancel_bound_commands_reject_substitution_and_replay(self):
+        journal, device, cancel, heat, ids = self.bound_cancel()
+        for field, value in (('planDigest', '0' * 64),
+                             ('deviceEpoch', str(uuid.uuid4())),
+                             ('sourceEpoch', 'another'),
+                             ('configDigest', 'b' * 64),
+                             ('path', 'other.gcode')):
+            request = dict(cancel['request'])
+            request[field] = value
+            with self.assertRaises(ValueError):
+                journal.dispatch(self.signed_cancel(**request))
+        with self.assertRaises(ValueError):
+            journal.dispatch(self.signed_cancel())
+        with self.assertRaises(ValueError):
+            journal.heat_clear(dict(cancel, command='heat_clear'), device.clear)
+        self.assertIsNone(device.state['owner'])
+        self.assertEqual(device.state['targets']['extruder'], 255)
+        journal.heat_clear(heat, device.clear)
+        for other in (journal, self.cancel_journal(self.klippy)):
+            with self.assertRaises(ValueError):
+                other.heat_clear(heat, self.fail)
+        for change in (dict(operationId='other'), dict(printState='printing')):
+            with self.assertRaises(ValueError):
+                journal.dispatch(self.signed_cancel(
+                    **dict(cancel['request'], **change)))
+        journal.dispatch(cancel)
+        with self.assertRaises(ValueError):
+            journal.dispatch(cancel)
+        self.assertTrue(journal.stop(*ids))
+        with self.assertRaises(ValueError):
+            journal.stop(*ids)
+        self.assertIsNone(journal.read_terminal(*ids))
+
+    def test_cancel_stop_requires_both_targets_at_clear_and_stop(self):
+        for targets in ({'heater_bed': 0}, {'extruder': 0},
+                        {'extruder': 255, 'heater_bed': 0},
+                        {'extruder': 0, 'heater_bed': 85},
+                        {'extruder': False, 'heater_bed': 0},
+                        {'extruder': 0, 'heater_bed': 0, 'other': 0}):
+            with self.subTest(targets=targets):
+                journal, device, cancel, heat, ids = self.bound_cancel()
+                journal.heat_clear(
+                    heat, lambda: device.state.update(targets=targets))
+                journal.dispatch(cancel)
+                device.clear()
+                self.assertFalse(journal.stop(*ids))
+                self.assertEqual(journal.read(*ids)['result'],
+                                 'handler_returned')
+                self.assertIsNone(journal.read_terminal(*ids))
+                with self.assertRaises(ValueError):
+                    journal.cleanup_before(*ids, str(uuid.uuid4()))
+                self.assertEqual(device.state['cleanupCount'], 0)
+
+    def test_cancel_stop_rejects_motion_and_stale_queue_evidence(self):
+        for fault in (dict(moving=True), dict(pending=1), dict(inFlight=1),
+                      dict(residual=1), dict(inFlight=False),
+                      dict(targets={'heater_bed': 0})):
+            with self.subTest(fault=fault):
+                journal, device, cancel, heat, ids = self.bound_cancel()
+                journal.dispatch(cancel)
+                journal.heat_clear(heat, device.clear)
+                device.state.update(fault)
+                self.assertFalse(journal.stop(*ids))
+                with self.assertRaises(ValueError):
+                    journal.stop(*ids)
+                self.assertIsNone(journal.read_terminal(*ids))
+
+    def test_cancel_old_queue_cannot_drain_away_a_failed_handoff(self):
+        journal, device, cancel, heat, ids = self.bound_cancel()
+        fence = device.fence
+
+        def handoff():
+            fence()
+            device.state['inFlight'] = 1
+
+        device.fence = handoff
+        journal.dispatch(cancel)
+        device.state['inFlight'] = 0
+        journal.heat_clear(heat, device.clear)
+        self.assertFalse(journal.stop(*ids))
+        self.assertIsNone(journal.read_terminal(*ids))
+
+    def test_cancel_changed_evidence_blocks_cleanup_before_submission(self):
+        for fault in ('generation', 'handler', 'heat'):
+            with self.subTest(fault=fault):
+                journal, device, cancel, heat, ids = self.bound_cancel()
+                journal.dispatch(cancel)
+                journal.heat_clear(heat, device.clear)
+                self.assertTrue(journal.stop(*ids))
+                with sqlite3.connect(journal.issuer.database) as db:
+                    if fault == 'generation':
+                        device.state['generation'] -= 1
+                    elif fault == 'handler':
+                        db.execute('UPDATE screen_cancellations SET '
+                                   'receipt=NULL WHERE start_id=?', ids[:1])
+                    else:
+                        db.execute('UPDATE screen_cancel_boundaries SET '
+                                   'heat_digest=? WHERE start_id=?',
+                                   ('0' * 64, ids[0]))
+                db.close()
+                with self.assertRaises(ValueError):
+                    journal.cleanup_before(*ids, str(uuid.uuid4()))
+                self.assertEqual(device.state['cleanupCount'], 0)
+                self.assertIsNone(journal.read_terminal(*ids))
+
+    def test_cancel_interrupted_heat_or_cleanup_cannot_retry(self):
+        journal, device, cancel, heat, ids = self.bound_cancel()
+
+        def interrupted_heat():
+            device.clear()
+            raise OSError('lost callback')
+
+        with self.assertRaises(OSError):
+            journal.heat_clear(heat, interrupted_heat)
+        with self.assertRaises(ValueError):
+            journal.heat_clear(heat, self.fail)
+        journal.dispatch(cancel)
+        self.assertFalse(journal.stop(*ids))
+
+        journal, device, cancel, heat, ids = self.bound_cancel()
+        journal.dispatch(cancel)
+        journal.heat_clear(heat, device.clear)
+        self.assertTrue(journal.stop(*ids))
+        cleanup = device.cleanup
+        submission = str(uuid.uuid4())
+
+        def interrupted_cleanup(value):
+            with sqlite3.connect(journal.issuer.database) as db:
+                row = db.execute(
+                    'SELECT cleanup_id, terminal FROM screen_cancel_boundaries '
+                    'WHERE start_id=?', (ids[0],)).fetchone()
+            db.close()
+            self.assertEqual(row, (value, None))
+            with ThreadPoolExecutor(1) as pool:
+                race = pool.submit(journal.cleanup_before, *ids, value)
+                with self.assertRaises(ValueError):
+                    race.result(timeout=2)
+            cleanup(value)
+            raise OSError('interrupted after submission')
+
+        device.cleanup = interrupted_cleanup
+        with self.assertRaises(OSError):
+            journal.cleanup_before(*ids, submission)
+        for other in (journal, self.cancel_journal(self.klippy)):
+            with self.assertRaises(ValueError):
+                other.cleanup_before(*ids, str(uuid.uuid4()))
+            with self.assertRaises(ValueError):
+                other.cleanup_after(*ids, submission)
+            self.assertIsNone(other.read_terminal(*ids))
+        self.assertEqual(device.state['cleanupCount'], 1)
+
+    def test_cancel_rollback_after_cleanup_blocks_signature(self):
+        for fault in (dict(deviceEpoch=str(uuid.uuid4())), dict(generation=7),
+                      dict(retiredGeneration=6), dict(owner='other'),
+                      dict(normalCancel=True), dict(onErrorGcode=True),
+                      dict(targets={'extruder': 0}), dict(residual=1),
+                      dict(cleanupCount=2)):
+            with self.subTest(fault=fault):
+                journal, device, cancel, heat, ids = self.bound_cancel()
+                journal.dispatch(cancel)
+                journal.heat_clear(heat, device.clear)
+                self.assertTrue(journal.stop(*ids))
+                submission = str(uuid.uuid4())
+                self.assertTrue(journal.cleanup_before(*ids, submission))
+                previous = device.snapshot()
+                device.state.update(fault)
+                with self.assertRaises(ValueError):
+                    journal.cleanup_after(*ids, submission)
+                device.state = previous
+                with self.assertRaises(ValueError):
+                    journal.cleanup_after(*ids, submission)
+                self.assertIsNone(journal.read_terminal(*ids))
+
+    def test_cancel_unique_cleanup_and_current_safety(self):
+        submission = str(uuid.uuid4())
+        journal, device, cancel, heat, ids = self.bound_cancel()
+        journal.dispatch(cancel)
+        journal.heat_clear(heat, device.clear)
+        self.assertTrue(journal.stop(*ids))
+        journal.cleanup_before(*ids, submission)
+        journal.cleanup_after(*ids, submission)
+        terminal = journal.read_terminal(*ids)
+        for fault in (dict(moving=True), dict(pending=1), dict(generation=7),
+                      dict(deviceEpoch=str(uuid.uuid4())), dict(residual=1),
+                      dict(targets={'extruder': 255, 'heater_bed': 0})):
+            with patch.dict(device.state, fault):
+                with self.assertRaises(ValueError):
+                    journal.safe_now(*ids)
+                self.assertEqual(journal.read_terminal(*ids), terminal)
+        journal, device, cancel, heat, ids = self.bound_cancel()
+        journal.dispatch(cancel)
+        journal.heat_clear(heat, device.clear)
+        self.assertTrue(journal.stop(*ids))
+        with self.assertRaises(sqlite3.IntegrityError):
+            journal.cleanup_before(*ids, submission)
+        self.assertEqual(device.state['cleanupCount'], 0)
+        self.assertIsNone(journal.read_terminal(*ids))
 
     def test_cancel_receipt_uses_original_start_and_survives_restart(self):
         k = self.klippy

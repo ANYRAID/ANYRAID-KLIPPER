@@ -289,6 +289,38 @@ instance. A read verifies the stored signature without calling the handler.
 The only result, `handler_returned`, leaves motion, heat targets and cleanup
 unverified.
 
+The loopback fixture can also bind a simulated device to the active signed
+start at capability discovery. The binding fixes the file and digest,
+configuration and plan digests, source epoch, device epoch and original
+queue generation. The journal accepts one pair of independently signed
+`cancel` and `heat_clear` dispatches, in either order, for the same request
+and operation. A legacy handler receipt cannot complete this pair.
+
+The simulator must retire the original queue generation, report stopped
+motion independently of the virtual SD worker, and have no queued, in-flight
+or delayed work. Both nozzle and bed targets must be present and zero when
+the heat-clear callback returns. A later zero cannot replace a missing
+reading. Before cleanup, the journal checks both targets and the motion
+boundary again, including ownership and exclusion of other cancellation
+and error handlers. It reserves a unique cleanup UUID in SQLite before
+calling the simulated cleanup. A second checkpoint must confirm the same
+owner and device, exactly one cleanup with that UUID and a still-safe
+boundary. Interrupted reservations are never replayed.
+
+The terminal signature uses `screen-history-cancel-terminal-v1` followed by
+a zero byte and the same compact JSON encoding. The array starts with all
+twelve handler receipt values, including `handler_returned`, then appends
+`configDigest`, `planDigest`, `sourceEpoch`, `deviceEpoch`, `heatIntentSha256`,
+`motion`, `heat`, `cleanupId` and `residual`. The heat digest covers the
+separate signed heat-clear message. The only accepted status strings are
+`fenced_stopped`, `extruder=0,heater_bed=0` and `none`, respectively.
+
+Historical reads verify both signatures without dispatching any commands.
+The independent current-state check also requires the original live device
+and a fresh observation of the same boundary. A restarted journal can only
+read history. This test interface has no webhook, does not measure physical
+motion or temperature, and cannot authorize hardware operation.
+
 ### gcode/restart
 
 This endpoint allows one to request a restart - it is similar to
