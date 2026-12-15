@@ -127,7 +127,7 @@ class LoopbackCancelJournal:
             changed = db.execute(
                 'UPDATE screen_cancellations SET receipt=? WHERE '
                 'start_id=? AND operation_id=? AND intent_digest=? '
-                'AND receipt IS NULL', (json.dumps(receipt), *key))
+                'AND receipt IS NULL', (json.dumps(receipt),) + key)
             if changed.rowcount != 1:
                 raise ValueError('Cancellation reservation lost')
             self._live(start, 'cancelled')
