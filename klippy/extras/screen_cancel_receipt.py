@@ -96,8 +96,8 @@ class LoopbackCancelJournal:
             raise ValueError('Invalid cancellation identity')
         self._verify(start, RECEIPT_DOMAIN, RECEIPT_FIELDS)
         values = ['screen-loopback-control-dispatch-v1', start['origin'],
-                  start['databaseGeneration'], 'cancel',
-                  *sorted(request.items())]
+                  start['databaseGeneration'], 'cancel']
+        values.extend(sorted(request.items()))
         payload = json.dumps(values, ensure_ascii=False,
                              separators=(',', ':')).encode('utf-8')
         signature = base64.urlsafe_b64decode(intent['signature'] + '==')
